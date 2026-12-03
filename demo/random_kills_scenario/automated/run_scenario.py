@@ -7,11 +7,14 @@ Uso (desde cualquier directorio):
 Fases:
   1. Preparación: regenera el compose del escenario, limpia estado y salidas, levanta todo y
      espera a que los health checkers elijan líder.
-  2. Referencia: la primera corrida de los clientes, sin fallas, se guarda como referencia
-     (o se usa --reference-dir).
-  3. Chaos: scripts/chaos_monkey.py mata nodos mientras scripts/clients_loop.py relanza clientes.
-  4. Verificación: resultados iguales a la referencia, cada nodo matado revivido, sin estado de
-     clientes en data/state, colas de RabbitMQ en 0 y bajas ocurridas con clientes procesando.
+  2. Referencia: sin --reference-dir, la primera corrida de los clientes (sin fallas) se guarda
+     como referencia y se vuelven a lanzar los clientes. Con --reference-dir se saltea: el chaos
+     arranca sobre la corrida inicial de los clientes.
+  3. Chaos: scripts/chaos_monkey.py mata nodos mientras corren los clientes, hasta que terminan
+     todos o se cumple --duration.
+  4. Verificación: resultados de cada cliente iguales a la referencia, cada nodo matado revivido,
+     sin estado de clientes en data/state, colas de RabbitMQ en 0 y bajas ocurridas con clientes
+     procesando.
   5. Informe (data/output/scenario_runs/<fecha>/report.md) y teardown.
 
 Código de salida: 0 pasó, 1 falló alguna verificación, 2 error de preparación, 130 interrumpido.
@@ -38,13 +41,6 @@ QUERIES = range(1, 6)
 KILL_ATTEMPT_RE = re.compile(r"Killing Container: (\S+)")
 KILL_RE = re.compile(r"Killed Container: (\S+)")
 RESTART_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z).*?Restarting node (\S+)")
-RUN_STARTED_RE = re.compile(r"\] (client_\d+): corrida \d+ (?:iniciada|en curso)")
-RUN_ENDED_RE = re.compile(r"\] (client_\d+): corrida \d+ (?:terminó|caída|interrumpida)")
-STUCK_RE = re.compile(r"\] (client_\d+): sigue corriendo")
-SUMMARY_OK_RE = re.compile(r"^(client_\d+ corrida \d+): OK$")
-SUMMARY_DIFF_RE = re.compile(r"^(client_\d+ corrida \d+): (DIFIERE en [^(]*)")
-SUMMARY_CRASH_RE = re.compile(r"^(client_\d+ corrida \d+): ((?:caída|interrumpida).*)$")
-SUMMARY_TOTALS_RE = re.compile(r"^Corridas: \d+ \| terminadas: \d+")
 
 # Líneas de los contenedores que se muestran en vivo, por tipo de contenedor.
 LIVE_LOGS = {
@@ -102,37 +98,24 @@ def match_revivals(kills, restarts, tolerance=1.0):
     return matched
 
 
-def parse_loop_output(lines):
-    """Interpreta la salida de scripts/clients_loop.py."""
-    result = {"ok": [], "differ": [], "crashed": [], "stuck": [], "complete": False}
-    for line in lines:
-        line = line.rstrip()
-        if match := SUMMARY_OK_RE.match(line):
-            result["ok"].append(match.group(1))
-        elif match := SUMMARY_DIFF_RE.match(line):
-            result["differ"].append(f"{match.group(1)}: {match.group(2).strip()}")
-        elif match := SUMMARY_CRASH_RE.match(line):
-            result["crashed"].append(f"{match.group(1)}: {match.group(2)}")
-        elif match := STUCK_RE.search(line):
-            result["stuck"].append(match.group(1))
-        elif SUMMARY_TOTALS_RE.match(line):
-            result["complete"] = True
-    return result
+def compare_query(query, produced, expected):
+    script = "scripts/compare_q2_deterministic.py" if query == 2 else "scripts/compare_specific_outputs.py"
+    result = subprocess.run([sys.executable, script, "-f1", produced, "-f2", expected],
+                            capture_output=True, text=True)
+    return result.returncode == 0
 
 
 def find_failures(matched, down_nodes, clients, residual, queues, kills_while_busy, min_kills, errors=()):
     """Devuelve los motivos de falla; una lista vacía significa que el escenario pasó."""
     failures = list(errors)
-    if not clients["complete"]:
-        failures.append("clients_loop no llegó a imprimir su resumen")
     if clients["differ"]:
-        failures.append(f"corridas que difieren de la referencia: {'; '.join(clients['differ'])}")
+        failures.append(f"clientes que difieren de la referencia: {'; '.join(clients['differ'])}")
     if clients["crashed"]:
-        failures.append(f"corridas de clientes caídas o interrumpidas: {'; '.join(clients['crashed'])}")
+        failures.append(f"clientes caídos o interrumpidos: {'; '.join(clients['crashed'])}")
     if clients["stuck"]:
         failures.append(f"clientes colgados sin terminar: {', '.join(clients['stuck'])}")
     if not clients["ok"] and not clients["differ"]:
-        failures.append("ninguna corrida de cliente llegó a validarse")
+        failures.append("ningún cliente llegó a validarse")
     unrevived = sorted({node for node, _, restarted_at in matched if restarted_at is None})
     if unrevived:
         failures.append(f"nodos sin revivir: {', '.join(unrevived)}")
@@ -265,13 +248,14 @@ class Scenario:
         self.run_dir = os.path.join(REPO_ROOT, args.runs_dir, datetime.now().strftime("%Y%m%d_%H%M%S"))
         self.services = []
         self.stack_started = False
-        self.chaos = self.loop = None
+        self.chaos = None
         self.followers = []
         self.lock = threading.Lock()
         self.kills = []  # (nodo, epoch, había clientes procesando)
         self.active_runs = set()
         self.pending_kill = None  # (nodo, epoch, ocupado) de la baja en curso
-        self.loop_lines = []
+        self.client_runs = {}  # cliente -> StartedAt de la corrida que se valida
+        self.client_exits = {}  # cliente -> exit code al terminar
         self.errors = []
         self.early_restarts = []
 
@@ -326,42 +310,82 @@ class Scenario:
 
     # Fase 2
     def build_reference(self):
-        console.say("ESCENARIO", "Fase 2/5: corrida de referencia sin fallas")
         clients = self.named("client")
-        deadline = time.time() + self.args.reference_timeout_sec
-        while any(self.is_running(c) for c in clients):
-            if time.time() > deadline:
-                raise ScenarioError("los clientes no terminaron la corrida sin fallas")
-            time.sleep(1)
-        for client in clients:
-            code = run(["docker", "inspect", "-f", "{{.State.ExitCode}}", client]).stdout.strip()
-            if code != "0":
-                raise ScenarioError(f"el sistema no funciona sin fallas: {client} salió con código {code}")
-
-        reference = self.args.reference_dir
-        if reference is None:
+        if self.args.reference_dir is not None:
+            console.say("ESCENARIO", "Fase 2/5: se usa la referencia dada; el chaos arranca sobre "
+                                     "la corrida inicial de los clientes")
+            reference = self.args.reference_dir
+        else:
+            console.say("ESCENARIO", "Fase 2/5: corrida de referencia sin fallas")
+            deadline = time.time() + self.args.reference_timeout_sec
+            while any(self.is_running(c) for c in clients):
+                if time.time() > deadline:
+                    raise ScenarioError("los clientes no terminaron la corrida sin fallas")
+                time.sleep(1)
+            for client in clients:
+                code = run(["docker", "inspect", "-f", "{{.State.ExitCode}}", client]).stdout.strip()
+                if code != "0":
+                    raise ScenarioError(f"el sistema no funciona sin fallas: {client} salió con código {code}")
             reference = os.path.join(self.run_dir, "reference")
             for client in clients:
-                index = client.rsplit("_", 1)[1]
-                shutil.copytree(f"data/output/output_{index}", os.path.join(reference, f"results_{index}"))
+                shutil.copytree(self.output_dir(client), os.path.join(reference, f"results_{self.index(client)}"))
         missing = [path for client in clients for q in QUERIES
                    if not os.path.isfile(path := os.path.join(
-                       reference, f"results_{client.rsplit('_', 1)[1]}", f"query_{q}_result.txt"))]
+                       reference, f"results_{self.index(client)}", f"query_{q}_result.txt"))]
         if missing:
             raise ScenarioError(f"faltan resultados de referencia, p. ej. {missing[0]}")
         console.say("ESCENARIO", f"Referencia: {os.path.relpath(reference, REPO_ROOT)}")
+        if self.args.reference_dir is None:
+            self.relaunch_clients(clients)
         return reference
 
+    @staticmethod
+    def index(client):
+        return client.rsplit("_", 1)[1]
+
+    def output_dir(self, client):
+        return os.path.join("data", "output", f"output_{self.index(client)}")
+
+    def relaunch_clients(self, clients):
+        """Segunda corrida de los clientes, la que recibe el chaos. Se borra la salida anterior
+        para no validar resultados viejos."""
+        run(["docker", "run", "--rm", "-v", f"{REPO_ROOT}/data/output:/out", "busybox", "sh", "-c",
+             " ".join(f"rm -rf /out/output_{self.index(c)};" for c in clients)])
+        run(["docker", "start", *clients])
+        console.say("CLIENTES", f"relanzados para el chaos: {', '.join(clients)}")
+
     # Fase 3
-    def on_loop_line(self, line):
+    def client_state(self, client):
+        """(corriendo, exit code, StartedAt) o None si no existe."""
+        result = run(["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}} {{.State.StartedAt}}",
+                      client], check=False)
+        if result.returncode != 0:
+            return None
+        running, code, started_at = result.stdout.split()
+        return running == "true", int(code), started_at
+
+    def poll_clients(self):
+        """Actualiza qué clientes siguen procesando; devuelve cuántos."""
+        for client in self.named("client"):
+            if client in self.client_exits:
+                continue
+            state = self.client_state(client)
+            if state is None:
+                continue
+            running, code, started_at = state
+            self.client_runs.setdefault(client, started_at)
+            if started_at != self.client_runs[client]:
+                self.client_exits[client] = "reiniciado por fuera del escenario"
+            elif not running:
+                self.client_exits[client] = code
+                console.say("CLIENTES", f"{client} terminó (exit {code})")
+            with self.lock:
+                if client in self.client_exits:
+                    self.active_runs.discard(client)
+                else:
+                    self.active_runs.add(client)
         with self.lock:
-            self.loop_lines.append(line)
-            if match := RUN_STARTED_RE.search(line):
-                self.active_runs.add(match.group(1))
-            elif match := RUN_ENDED_RE.search(line):
-                self.active_runs.discard(match.group(1))
-        if line.strip():
-            console.say("CLIENTES", re.sub(r"^\[CLIENTS LOOP [\d:]+\] ", "", line))
+            return len(self.active_runs)
 
     def on_chaos_line(self, line):
         # La hora de la baja es la del intento: la señal llega antes de que `docker kill`
@@ -380,9 +404,9 @@ class Scenario:
         else:
             console.say("CHAOS", re.sub(r"^\[CHAOS MONKEY [\d:]+\] ", "", line))
 
-    def inject_failures(self, reference):
+    def inject_failures(self):
         console.say("ESCENARIO", f"Fase 3/5: bajas al azar cada {self.args.kill_interval_sec}s "
-                                 f"durante {self.args.duration_sec}s")
+                                 f"mientras corren los clientes (máximo {self.args.duration_sec}s)")
         self.since = time.time()
         # Reinicios sin que nadie matara nada: la referencia no fue del todo "sin fallas".
         self.early_restarts = sorted({node for node, at in self.collect_restarts(since=0) if at < self.since})
@@ -390,32 +414,27 @@ class Scenario:
             console.say("ESCENARIO", f"AVISO: reiniciados antes del chaos: {', '.join(self.early_restarts)}")
         for prefix, (tag, pattern) in LIVE_LOGS.items():
             self.followers += [LogFollower(name, tag, pattern, self.since) for name in self.named(prefix)]
-        self.loop, loop_reader = spawn(
-            [sys.executable, "-u", "scripts/clients_loop.py", "--compose-file", self.args.compose_file,
-             "--duration", str(self.args.duration_sec), "--reference-dir", reference,
-             "--runs-dir", os.path.join(self.run_dir, "runs"),
-             "--drain-timeout", str(self.args.drain_timeout_sec)], self.on_loop_line)
-        deadline = time.time() + self.args.duration_sec
-        time.sleep(3)  # para que la primera baja ya encuentre clientes procesando
+        if self.poll_clients() == 0:
+            raise ScenarioError("no hay clientes procesando: el chaos no tendría a quién afectar")
         self.chaos, chaos_reader = spawn(
             [sys.executable, "-u", "scripts/chaos_monkey.py", "--config", self.args.chaos_config,
              "--compose-file", self.args.compose_file, "--interval", str(self.args.kill_interval_sec)],
             self.on_chaos_line)
+        deadline = time.time() + self.args.duration_sec
         while time.time() < deadline:
             if self.chaos.poll() is not None:
                 self.errors.append(f"el chaos monkey terminó antes de tiempo (código {self.chaos.returncode})")
                 break
-            time.sleep(0.5)
+            if self.poll_clients() == 0:
+                console.say("ESCENARIO", "Terminaron todos los clientes")
+                break
+            time.sleep(1)
         stop_process(self.chaos)
         chaos_reader.join(10)
-        console.say("ESCENARIO", "Chaos detenido; esperando a los clientes en curso y validando")
-        try:
-            # El margen extra cubre la comparación de resultados al final del loop.
-            self.loop.wait(self.args.duration_sec + self.args.drain_timeout_sec + 300)
-        except subprocess.TimeoutExpired:
-            self.errors.append("clients_loop no terminó a tiempo")
-            stop_process(self.loop)
-        loop_reader.join(10)
+        console.say("ESCENARIO", "Chaos detenido; esperando a los clientes en curso")
+        drain_deadline = time.time() + self.args.drain_timeout_sec
+        while self.poll_clients() > 0 and time.time() < drain_deadline:
+            time.sleep(1)
 
     # Fase 4
     def is_running(self, container):
@@ -458,17 +477,37 @@ class Scenario:
                 return residual, queues
             time.sleep(2)
 
-    def verify(self):
+    def check_clients(self, reference):
+        result = {"ok": [], "differ": [], "crashed": [], "stuck": []}
+        for client in self.named("client"):
+            outcome = self.client_exits.get(client)
+            if outcome is None:
+                result["stuck"].append(client)
+                continue
+            if outcome != 0:
+                result["crashed"].append(f"{client}: {outcome if isinstance(outcome, str) else f'exit {outcome}'}")
+                continue
+            output = os.path.join(self.run_dir, "results", client)
+            shutil.copytree(self.output_dir(client), output)
+            expected = os.path.join(reference, f"results_{self.index(client)}")
+            failed = [q for q in QUERIES if not compare_query(
+                q, os.path.join(output, f"query_{q}_result.txt"), os.path.join(expected, f"query_{q}_result.txt"))]
+            if failed:
+                result["differ"].append(f"{client}: DIFIERE en {', '.join(f'q{q}' for q in failed)}")
+                console.say("CLIENTES", f"{client}: DIFIERE en {', '.join(f'q{q}' for q in failed)}")
+            else:
+                result["ok"].append(client)
+                console.say("CLIENTES", f"{client}: resultados iguales a la referencia")
+        return result
+
+    def verify(self, reference):
         console.say("ESCENARIO", "Fase 4/5: verificando reinicios, limpieza y resultados")
+        clients = self.check_clients(reference)
         matched, down = self.check_revivals()
         residual, queues = self.check_cleanup()
-        with self.lock:
-            clients = parse_loop_output(self.loop_lines)
         busy = sum(1 for _, _, was_busy in self.kills if was_busy)
         failures = find_failures(matched, down, clients, residual, queues, busy,
                                  self.args.min_kills, self.errors)
-        if self.loop.returncode != 0 and not clients["differ"]:
-            failures.append(f"clients_loop salió con código {self.loop.returncode}")
         return matched, down, clients, residual, queues, failures
 
     # Fase 5
@@ -478,7 +517,8 @@ class Scenario:
         lines = [
             f"# Bajas al azar — RESULTADO: {'OK' if not failures else 'FALLA'}",
             "",
-            f"- Duración del chaos: {self.args.duration_sec}s, una baja cada {self.args.kill_interval_sec}s",
+            f"- Chaos: una baja cada {self.args.kill_interval_sec}s mientras corren los clientes "
+            f"(máximo {self.args.duration_sec}s)",
             f"- Referencia: {os.path.relpath(reference, REPO_ROOT)}",
             f"- Reinicios del health checker antes del chaos: {', '.join(self.early_restarts) or 'ninguno'}",
             "",
@@ -498,8 +538,8 @@ class Scenario:
             "```",
             f"Bajas: {len(matched)} (gateways: {gateways}) | revividas: {revived} | "
             f"sin revivir: {len(matched) - revived}",
-            f"Corridas de clientes: OK {len(clients['ok'])} | DIFIEREN {len(clients['differ'])} | "
-            f"caídas {len(clients['crashed'])} | colgadas {len(clients['stuck'])}",
+            f"Clientes: OK {len(clients['ok'])} | DIFIEREN {len(clients['differ'])} | "
+            f"caídos {len(clients['crashed'])} | colgados {len(clients['stuck'])}",
             f"Contenedores caídos al final: {', '.join(down) or 'ninguno'}",
             f"Directorios de estado de clientes: {len(residual)} | colas con mensajes: "
             f"{'sin datos' if queues is None else len(queues)}",
@@ -522,7 +562,6 @@ class Scenario:
 
     def close(self):
         stop_process(self.chaos)
-        stop_process(self.loop)
         for follower in self.followers:
             follower.stop()
         if not self.stack_started:
@@ -550,8 +589,8 @@ class Scenario:
         console.file = open(os.path.join(self.run_dir, "console.log"), "w", encoding="utf-8")
         self.prepare()
         reference = self.build_reference()
-        self.inject_failures(reference)
-        matched, down, clients, residual, queues, failures = self.verify()
+        self.inject_failures()
+        matched, down, clients, residual, queues, failures = self.verify(reference)
         console.say("ESCENARIO", "Fase 5/5: informe")
         self.report(reference, matched, down, clients, residual, queues, failures)
         return 1 if failures else 0
@@ -566,10 +605,12 @@ def parse_args(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=CONFIG_PATH, help="Archivo de configuración del escenario")
-    parser.add_argument("--duration", dest="duration_sec", type=int, help="Segundos de bajas al azar")
+    parser.add_argument("--duration", dest="duration_sec", type=int,
+                        help="Máximo de segundos de bajas al azar (antes se corta si terminan los clientes)")
     parser.add_argument("--kill-interval", dest="kill_interval_sec", type=float, help="Segundos entre bajas")
     parser.add_argument("--min-kills", type=int, help="Mínimo de bajas para dar la prueba por válida")
-    parser.add_argument("--reference-dir", help="Directorio con results_N/ a usar como referencia "
+    parser.add_argument("--reference-dir", help="Directorio con results_N/ a usar como referencia; "
+                                                "saltea la corrida sin fallas y el chaos arranca enseguida "
                                                 "(por defecto, la corrida sin fallas de la fase 2)")
     parser.add_argument("--keep-up", action="store_true", help="No bajar el sistema al terminar")
     parser.set_defaults(**config)
