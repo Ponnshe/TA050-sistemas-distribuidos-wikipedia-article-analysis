@@ -2,9 +2,27 @@ package middleware
 
 import (
 	"fmt"
+	"log/slog"
+	"os"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
+
+var OnConnectionLost = func(err error) {
+	slog.Error("AMQP connection lost, exiting so the node gets restarted", "err", err)
+	os.Exit(1)
+}
+
+func watchClose(connClosed, chanClosed <-chan *amqp.Error) {
+	var err *amqp.Error
+	select {
+	case err = <-connClosed:
+	case err = <-chanClosed:
+	}
+	if err != nil {
+		OnConnectionLost(err)
+	}
+}
 
 func connect(settings ConnSettings) (*amqp.Connection, *amqp.Channel, error) {
 	url := fmt.Sprintf("amqp://guest:guest@%s:%d/", settings.Hostname, settings.Port)
@@ -24,6 +42,7 @@ func connect(settings ConnSettings) (*amqp.Connection, *amqp.Channel, error) {
 		return nil, nil, ErrMessageMiddlewareDisconnected
 	}
 
+	go watchClose(connection.NotifyClose(make(chan *amqp.Error, 1)), channel.NotifyClose(make(chan *amqp.Error, 1)))
 	return connection, channel, nil
 }
 
