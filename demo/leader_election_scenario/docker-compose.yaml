@@ -3,6 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
     container_name: health_checker_0
     depends_on: &id001 []
     environment:
@@ -27,9 +28,8 @@ services:
     volumes:
     - /var/run/docker.sock:/var/run/docker.sock
   health_checker_1:
-    build:
-      context: ../..
-      dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
+    pull_policy: never
     container_name: health_checker_1
     depends_on: *id001
     environment:
@@ -54,9 +54,8 @@ services:
     volumes:
     - /var/run/docker.sock:/var/run/docker.sock
   health_checker_2:
-    build:
-      context: ../..
-      dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
+    pull_policy: never
     container_name: health_checker_2
     depends_on: *id001
     environment:

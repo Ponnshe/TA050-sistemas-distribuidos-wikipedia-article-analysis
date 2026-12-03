@@ -87,6 +87,36 @@ def add_log_level(docker_compose):
         if service_name != "rabbitmq":
             service_def.setdefault("environment", []).append("LOG_LEVEL=${LOG_LEVEL:-info}")
 
+def image_name_for(build):
+    """Nombre de imagen por tipo de nodo, derivado del Dockerfile (p. ej. ta050/bio_filter)."""
+    dockerfile = build.get("dockerfile", "Dockerfile")
+    folder = os.path.dirname(dockerfile) or build.get("context", ".")
+    return f"ta050/{os.path.basename(os.path.normpath(folder))}"
+
+
+def share_images(docker_compose):
+    """Las replicas de un mismo tipo comparten imagen: solo la primera declara `build`,
+    asi el binario se compila una vez por tipo y no una vez por replica."""
+    built = set()
+    for service_name, service_def in list(docker_compose["services"].items()):
+        build = service_def.get("build")
+        if build is None:
+            continue
+        image = image_name_for(build)
+        rebuilt = {}
+        for key, value in service_def.items():
+            if key == "build":
+                if image not in built:
+                    rebuilt["build"] = value
+                rebuilt["image"] = image
+                if image in built:
+                    rebuilt["pull_policy"] = "never"
+            else:
+                rebuilt[key] = value
+        built.add(image)
+        docker_compose["services"][service_name] = rebuilt
+
+
 def generate_client_containers(docker_compose, config):
     for i in range(config["cant_clients"]):
         container_name = f"client_{i}"
@@ -630,6 +660,7 @@ def main():
     add_persistence(docker_compose, config, config["monitored_types"])
     generate_health_checker_containers(docker_compose, config)
     add_log_level(docker_compose)
+    share_images(docker_compose)
 
     output_path = os.path.abspath(output_filename)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)

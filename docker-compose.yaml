@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: src/client/Dockerfile
+    image: ta050/client
     container_name: client_0
     depends_on:
     - load_balancer
@@ -19,9 +20,8 @@ services:
     - ./data/input:/input
     - ./data/output:/output
   client_1:
-    build:
-      context: .
-      dockerfile: src/client/Dockerfile
+    image: ta050/client
+    pull_policy: never
     container_name: client_1
     depends_on:
     - load_balancer
@@ -38,9 +38,8 @@ services:
     - ./data/input:/input
     - ./data/output:/output
   client_2:
-    build:
-      context: .
-      dockerfile: src/client/Dockerfile
+    image: ta050/client
+    pull_policy: never
     container_name: client_2
     depends_on:
     - load_balancer
@@ -60,6 +59,7 @@ services:
     build:
       context: .
       dockerfile: src/gateway/Dockerfile
+    image: ta050/gateway
     container_name: gateway_0
     depends_on:
       rabbitmq:
@@ -88,9 +88,8 @@ services:
     volumes:
     - ./data/state/gateway_0:/app/state
   gateway_1:
-    build:
-      context: .
-      dockerfile: src/gateway/Dockerfile
+    image: ta050/gateway
+    pull_policy: never
     container_name: gateway_1
     depends_on:
       rabbitmq:
@@ -122,6 +121,7 @@ services:
     build:
       context: .
       dockerfile: src/load_balancer/Dockerfile
+    image: ta050/load_balancer
     container_name: load_balancer
     depends_on:
     - gateway_0
@@ -139,6 +139,7 @@ services:
     build:
       context: ./src/rabbitmq
       dockerfile: Dockerfile
+    image: ta050/rabbitmq
     container_name: rabbitmq
     environment:
     - RABBITMQ_LOG_LEVELS=error
@@ -159,6 +160,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/column_filter/Dockerfile
+    image: ta050/column_filter
     container_name: column_filter_0
     depends_on:
     - vocabulary_extractor_0
@@ -188,9 +190,8 @@ services:
     volumes:
     - ./data/state/column_filter_0:/app/state
   column_filter_1:
-    build:
-      context: .
-      dockerfile: src/workers/column_filter/Dockerfile
+    image: ta050/column_filter
+    pull_policy: never
     container_name: column_filter_1
     depends_on:
     - vocabulary_extractor_0
@@ -223,6 +224,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/vocabulary_extractor/Dockerfile
+    image: ta050/vocabulary_extractor
     container_name: vocabulary_extractor_0
     depends_on:
     - year_splitter_0
@@ -258,9 +260,8 @@ services:
     volumes:
     - ./data/state/vocabulary_extractor_0:/app/state
   vocabulary_extractor_1:
-    build:
-      context: .
-      dockerfile: src/workers/vocabulary_extractor/Dockerfile
+    image: ta050/vocabulary_extractor
+    pull_policy: never
     container_name: vocabulary_extractor_1
     depends_on:
     - year_splitter_0
@@ -299,6 +300,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/shared_words_aggregator/Dockerfile
+    image: ta050/shared_words_aggregator
     container_name: shared_words_aggregator_0
     depends_on:
     - q3_aggregator_0
@@ -326,9 +328,8 @@ services:
     volumes:
     - ./data/state/shared_words_aggregator_0:/app/state
   shared_words_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/shared_words_aggregator/Dockerfile
+    image: ta050/shared_words_aggregator
+    pull_policy: never
     container_name: shared_words_aggregator_1
     depends_on:
     - q3_aggregator_0
@@ -359,6 +360,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/year_splitter/Dockerfile
+    image: ta050/year_splitter
     container_name: year_splitter_0
     depends_on:
     - old_articles_averager_0
@@ -390,9 +392,8 @@ services:
     volumes:
     - ./data/state/year_splitter_0:/app/state
   year_splitter_1:
-    build:
-      context: .
-      dockerfile: src/workers/year_splitter/Dockerfile
+    image: ta050/year_splitter
+    pull_policy: never
     container_name: year_splitter_1
     depends_on:
     - old_articles_averager_0
@@ -427,6 +428,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/old_articles_averager/Dockerfile
+    image: ta050/old_articles_averager
     container_name: old_articles_averager_0
     depends_on:
     - above_average_filter_0
@@ -453,9 +455,8 @@ services:
     volumes:
     - ./data/state/old_articles_averager_0:/app/state
   old_articles_averager_1:
-    build:
-      context: .
-      dockerfile: src/workers/old_articles_averager/Dockerfile
+    image: ta050/old_articles_averager
+    pull_policy: never
     container_name: old_articles_averager_1
     depends_on:
     - above_average_filter_0
@@ -485,6 +486,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/above_average_filter/Dockerfile
+    image: ta050/above_average_filter
     container_name: above_average_filter_0
     depends_on:
     - q5_aggregator_0
@@ -514,9 +516,8 @@ services:
     volumes:
     - ./data/state/above_average_filter_0:/app/state
   above_average_filter_1:
-    build:
-      context: .
-      dockerfile: src/workers/above_average_filter/Dockerfile
+    image: ta050/above_average_filter
+    pull_policy: never
     container_name: above_average_filter_1
     depends_on:
     - q5_aggregator_0
@@ -549,6 +550,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/year_filter/Dockerfile
+    image: ta050/year_filter
     container_name: year_filter_0
     depends_on:
     - english_filter_0
@@ -580,9 +582,8 @@ services:
     volumes:
     - ./data/state/year_filter_0:/app/state
   year_filter_1:
-    build:
-      context: .
-      dockerfile: src/workers/year_filter/Dockerfile
+    image: ta050/year_filter
+    pull_policy: never
     container_name: year_filter_1
     depends_on:
     - english_filter_0
@@ -617,6 +618,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/english_filter/Dockerfile
+    image: ta050/english_filter
     container_name: english_filter_0
     depends_on:
     - q1_aggregator_0
@@ -643,9 +645,8 @@ services:
     volumes:
     - ./data/state/english_filter_0:/app/state
   english_filter_1:
-    build:
-      context: .
-      dockerfile: src/workers/english_filter/Dockerfile
+    image: ta050/english_filter
+    pull_policy: never
     container_name: english_filter_1
     depends_on:
     - q1_aggregator_0
@@ -675,6 +676,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/bio_filter/Dockerfile
+    image: ta050/bio_filter
     container_name: bio_filter_0
     depends_on:
     - image_downloader_0
@@ -701,9 +703,8 @@ services:
     volumes:
     - ./data/state/bio_filter_0:/app/state
   bio_filter_1:
-    build:
-      context: .
-      dockerfile: src/workers/bio_filter/Dockerfile
+    image: ta050/bio_filter
+    pull_policy: never
     container_name: bio_filter_1
     depends_on:
     - image_downloader_0
@@ -733,6 +734,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/image_downloader/Dockerfile
+    image: ta050/image_downloader
     container_name: image_downloader_0
     depends_on:
     - q2_aggregator_0
@@ -780,9 +782,8 @@ services:
     - TOMBSTONE_TTL_SEC=600
     - LOG_LEVEL=${LOG_LEVEL:-info}
   image_downloader_1:
-    build:
-      context: .
-      dockerfile: src/workers/image_downloader/Dockerfile
+    image: ta050/image_downloader
+    pull_policy: never
     container_name: image_downloader_1
     depends_on:
     - q2_aggregator_0
@@ -833,6 +834,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/partial_top_aggregator/Dockerfile
+    image: ta050/partial_top_aggregator
     container_name: partial_top_aggregator_0
     depends_on:
     - q4_aggregator_0
@@ -859,9 +861,8 @@ services:
     volumes:
     - ./data/state/partial_top_aggregator_0:/app/state
   partial_top_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/partial_top_aggregator/Dockerfile
+    image: ta050/partial_top_aggregator
+    pull_policy: never
     container_name: partial_top_aggregator_1
     depends_on:
     - q4_aggregator_0
@@ -891,6 +892,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/result_aggregator/q1_result_aggregator/Dockerfile
+    image: ta050/q1_result_aggregator
     container_name: q1_aggregator_0
     depends_on:
     - gateway_0
@@ -916,9 +918,8 @@ services:
     volumes:
     - ./data/state/q1_aggregator_0:/app/state
   q1_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/result_aggregator/q1_result_aggregator/Dockerfile
+    image: ta050/q1_result_aggregator
+    pull_policy: never
     container_name: q1_aggregator_1
     depends_on:
     - gateway_0
@@ -947,6 +948,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/result_aggregator/q2_result_aggregator/Dockerfile
+    image: ta050/q2_result_aggregator
     container_name: q2_aggregator_0
     depends_on:
     - gateway_0
@@ -972,9 +974,8 @@ services:
     volumes:
     - ./data/state/q2_aggregator_0:/app/state
   q2_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/result_aggregator/q2_result_aggregator/Dockerfile
+    image: ta050/q2_result_aggregator
+    pull_policy: never
     container_name: q2_aggregator_1
     depends_on:
     - gateway_0
@@ -1003,6 +1004,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/result_aggregator/q3_result_aggregator/Dockerfile
+    image: ta050/q3_result_aggregator
     container_name: q3_aggregator_0
     depends_on:
     - gateway_0
@@ -1028,9 +1030,8 @@ services:
     volumes:
     - ./data/state/q3_aggregator_0:/app/state
   q3_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/result_aggregator/q3_result_aggregator/Dockerfile
+    image: ta050/q3_result_aggregator
+    pull_policy: never
     container_name: q3_aggregator_1
     depends_on:
     - gateway_0
@@ -1059,6 +1060,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/result_aggregator/q4_result_aggregator/Dockerfile
+    image: ta050/q4_result_aggregator
     container_name: q4_aggregator_0
     depends_on:
     - gateway_0
@@ -1084,9 +1086,8 @@ services:
     volumes:
     - ./data/state/q4_aggregator_0:/app/state
   q4_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/result_aggregator/q4_result_aggregator/Dockerfile
+    image: ta050/q4_result_aggregator
+    pull_policy: never
     container_name: q4_aggregator_1
     depends_on:
     - gateway_0
@@ -1115,6 +1116,7 @@ services:
     build:
       context: .
       dockerfile: src/workers/result_aggregator/q5_result_aggregator/Dockerfile
+    image: ta050/q5_result_aggregator
     container_name: q5_aggregator_0
     depends_on:
     - gateway_0
@@ -1140,9 +1142,8 @@ services:
     volumes:
     - ./data/state/q5_aggregator_0:/app/state
   q5_aggregator_1:
-    build:
-      context: .
-      dockerfile: src/workers/result_aggregator/q5_result_aggregator/Dockerfile
+    image: ta050/q5_result_aggregator
+    pull_policy: never
     container_name: q5_aggregator_1
     depends_on:
     - gateway_0
@@ -1171,6 +1172,7 @@ services:
     build:
       context: .
       dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
     container_name: health_checker_0
     depends_on: &id001
     - column_filter_0
@@ -1197,9 +1199,8 @@ services:
     volumes:
     - /var/run/docker.sock:/var/run/docker.sock
   health_checker_1:
-    build:
-      context: .
-      dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
+    pull_policy: never
     container_name: health_checker_1
     depends_on: *id001
     environment:
@@ -1224,9 +1225,8 @@ services:
     volumes:
     - /var/run/docker.sock:/var/run/docker.sock
   health_checker_2:
-    build:
-      context: .
-      dockerfile: src/health_checker/Dockerfile
+    image: ta050/health_checker
+    pull_policy: never
     container_name: health_checker_2
     depends_on: *id001
     environment:
