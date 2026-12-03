@@ -615,7 +615,7 @@ def generate_rabbitmq_container(docker_compose, config):
                 "interval": "5s",
                 "retries": 10,
                 "start_period": "50s",
-                "test": "rabbitmq-diagnostics check_port_connectivity",
+                "test": "su-exec rabbitmq rabbitmq-diagnostics check_port_connectivity",
                 "timeout": "3s",
             },
             "ports": [
