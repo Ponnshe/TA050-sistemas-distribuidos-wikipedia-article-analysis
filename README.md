@@ -1,156 +1,210 @@
-# TP Sistemas Distribuidos I: Wikipedia Article Analysis
+# Wikipedia Article Analysis: a fault-tolerant distributed pipeline in Go
 
-## Dataset
+A distributed system that processes Wikipedia articles (English and French, in
+Parquet format) and answers **five analytical queries** over them. It scales
+horizontally, survives random node failures without losing or duplicating
+results, and is validated automatically against a sequential reference
+implementation while a chaos monkey kills containers at random.
 
-Para descargar los archivos de input para probar el sistema, se utiliza el siguiente comando.
+It was built for *Distributed Systems I* (course code TA050) as a team project,
+in two stages: first a scalable message-oriented pipeline, then a fault
+tolerance layer on top of it.
+
+## Highlights
+
+- **Message-oriented pipeline** of 16 worker types (11 processing stages and 5
+  result sinks) connected through RabbitMQ, each one horizontally scalable and
+  sharded by `client_id` or `article_id`.
+- **Custom binary protocol** for the wire (TCP between client, load balancer and
+  gateway; AMQP between workers), hand-encoded with big-endian primitives. No
+  JSON or third-party serializers on the wire.
+- **Own fault tolerance stack, no libraries**: Bully leader election over TCP,
+  UDP heartbeats, and container restarts. Docker is used only to restart a
+  container, never to decide whether a node is alive.
+- **Exactly-once delivery to the client** through deterministic message IDs,
+  deduplication, and acking only after the state has been persisted.
+- **Crash-safe persistence**: write-ahead log with CRC32C per record, snapshots,
+  tombstones and group commit. A torn last record is detected on recovery and
+  truncated.
+- **Automated failure scenarios**: random kills, total catastrophe, leader
+  election, client/gateway crashes and message duplication, each checked against
+  a sequential oracle.
+
+## What it computes
+
+| Query | Question |
+|-------|----------|
+| Q1 | English articles last modified up to 2020 (inclusive). |
+| Q2 | Images of biography articles (section contains `biography` or `biographie`) up to 2020, downloaded from their `ImageURL`. |
+| Q3 | Unique words shared by English and French abstracts (stopwords and punctuation removed), sorted alphabetically. |
+| Q4 | Top 20 most frequent words across all abstracts (counted once per abstract, ties broken alphabetically). |
+| Q5 | Articles from 2021 on whose unique-word count exceeds the average of articles up to 2020. |
+
+Each query is delivered to the client as one complete result package, sent as
+soon as that query is ready and independently of the others. The client is
+passive: it never aggregates, sorts or reconciles fragments. It receives exactly
+five result packages plus control messages (`Redirect`, `Ack`, `EOF`) and writes
+them to `query_N_result.txt`.
+
+## Architecture
+
 ```
+                     ┌───────────────┐
+  client(s) ───────► │ load_balancer │  assigns a gateway (round robin)
+     │               └───────────────┘
+     │ streams batches of whole rows over TCP
+     ▼
+┌──────────┐     ┌────────────────────────────────────────────────┐
+│ gateway  │◄───►│ RabbitMQ (MOM)                                 │
+│ (xN)     │     │                                                │
+└──────────┘     │ column_filter ─► year_filter ─► english_filter ─► q1 sink
+                 │            │              └──► bio_filter ─► image_downloader ─► q2 sink
+                 │            └──► vocabulary_extractor ─► shared_words_aggregator ─► q3 sink
+                 │                          │          └──► partial_top_aggregator ─► q4 sink
+                 │                          └──► year_splitter ─► old_articles_averager ─┐
+                 │                                          └──► above_average_filter ◄──┘
+                 │                                                     └──► q5 sink
+                 └────────────────────────────────────────────────┘
+                                      ▲
+   health_checker cluster ── UDP heartbeats ──┘  (Bully leader election over TCP,
+   restarts dead containers via `docker restart`)
+```
+
+Components:
+
+- **client** asks the load balancer for a gateway (`Redirect`), streams its
+  Parquet rows in batches, and stores the five results.
+- **load_balancer** is a single TCP node that assigns gateways round robin.
+- **gateway** bridges TCP and the message broker, and routes by `ClientID`
+  (which embeds the gateway ID).
+- **workers** are the pipeline stages. Every worker follows the same shape:
+  `New`, `Run`, `handleMessage`, delegating to a shared `pipeline.Node` that
+  handles deduplication, EOF barriers with counts, persistence and ack.
+- **health_checker** is a cluster that monitors every node. The leader is chosen
+  with a Bully election, liveness is checked with UDP heartbeats, and a dead
+  node is restarted through the Docker socket.
+- **image_downloader** nodes also elect a leader that owns the global pause when
+  the Wikimedia API rate limits (HTTP 429), so no node sleeps on its own.
+
+### Fault tolerance in more detail
+
+- **Idempotency.** Internal messages carry `client_id`, `mcode`, `sender` and a
+  deterministic `msg_id`. Every emission is deterministic (map keys are sorted
+  before being split into chunks), so a replayed message produces the same ID
+  and is dropped as a duplicate.
+- **Ack discipline.** Workers never ack directly. `pipeline.Node` acks after
+  the data is durable, so a crash before that point only causes a redelivery.
+- **State on disk.** Stateful nodes keep a WAL per client. Accumulators either
+  retain raw data in the WAL or compact a state into a snapshot. Nothing lives
+  only in RAM.
+- **Cleanup.** Per-client state, files and in-memory data are released when a
+  query finishes and when a client disconnects or fails.
+
+## Repository layout
+
+```
+src/
+  client/  load_balancer/  gateway/  health_checker/
+  workers/            # column_filter, vocabulary_extractor, year_splitter,
+                      # year_filter, english_filter, bio_filter, image_downloader,
+                      # old_articles_averager, above_average_filter,
+                      # shared_words_aggregator, partial_top_aggregator,
+                      # result_aggregator (sinks for Q1..Q5)
+  common/             # pipeline, persistence (WAL), leader_election (Bully),
+                      # middleware (RabbitMQ), message_protocol, record, utils
+  rabbitmq/           # broker image and configuration
+scripts/              # input generators, sequential oracle, output comparators,
+                      # chaos monkey, docker-compose generator
+demo/                 # one folder per failure scenario
+docker-compose.yaml   # generated by scripts/update_docker_compose.py
+```
+
+## Running it
+
+### Requirements
+
+- Docker and Docker Compose
+- Go (see `go.mod`) for the sequential oracle and unit tests
+- Python 3 for the scripts. Input generation also needs `kagglehub`
+
+### 1. Get input data
+
+Inputs come from the Kaggle dataset
+`wikimedia-foundation/wikipedia-structured-contents`:
+
+```bash
 python3 scripts/generate_same_inputs.py
 ```
-Su archivo de configuración puede ser encontrado en `scripts/configs/generate_same_inputs_config.json`. Dentro de éste, se pueden configurar la *cantidad de clientes* para los cuales se quiere generar inputs, la *cantidad de archivos en inglés*, y la *cantidad de archivos en francés* a descargar.
 
-Durante la realización de la demo, se utilizaron los valores: `num_clients=3`, `en_files_sample_amount=20`, `fr_files_sample_amount=20`, permitiendo un volumen de datos de 2,1GB para cada cliente, que se procesan en un tiempo de aproximadamente 20 minutos. 
+Edit `scripts/configs/generate_same_inputs_config.json` to choose the number of
+clients and how many English and French files each one gets. Two files of each
+language is roughly 178 MB per client, which is a good size to start with.
 
-Para pruebas con volúmenes más pequeños, se puede utilizar:
-| Cantidad de Archivos  | Volumen por Cliente |
-| ------------- | ------------- |
-| `en=fr=2`     | 178MB     |
-| `en=fr=4`      | 375MB     |
-| `en=fr=8`      | 744MB     |
+### 2. Start the system
 
-Otros scripts que se pueden utilizar para generar los archivos de input incluyen:
+```bash
+make up        # builds and starts every service, then follows the logs
+make down      # stops and removes containers and volumes
 ```
-python3 scripts/generate_different_inputs.py 
-python3 scripts/generate_short_input.py
+
+The number of nodes of each type is configured in
+`scripts/configs/update_docker_compose_config.json`. After changing it,
+regenerate the compose file:
+
+```bash
+python3 scripts/update_docker_compose.py
 ```
-La diferencia entre éstos radica en cómo se reparten los archivos y qué tan largo es el/los archivos de input generados. Por ejemplo, `generate_same_inputs.py` permite repartir los mismos N archivos en inglés y M archivos en francés a todos los clientes especificados, cada input con un peso idéntico; mientras que `generate_different_inputs.py` reparte todos archivos diferentes entre los clientes, aunque cada input con un peso distinto. Ambos fueron utilizados previamente para de probar el sistema, pero por simplicidad solemos utilizar `generate_same_inputs.py`.
 
+Results are written to `data/output/output_<client>/`.
 
-## Solución Base
+### 3. Compute the reference result
 
-Para obtener una solución del sistema que luego pueda ser utilizada para comparar resultados con las ejecuciones de los escenarios, hay dos opciones.
-
-### Opción 1
-Para obtener una solución secuencial, se puede utilizar el siguiente script.
-```
+```bash
 go run scripts/solve_sequencially.go
 ```
-Este tiene un archivo de configuración en `scripts/configs/solve_sequencially_config.json`, donde se puede especificar de dónde obtiene los inputs, y dónde se almacenarán los resultados. Por defecto, deja los resultados en `data/expected_results`, si hay 2 clientes, generaría los directorios `data/expected_results/results_0` y `data/expected_results/results_1`.
 
-### Opción 2
+This writes the expected results to `data/expected_results/results_<client>/`
+using a plain sequential implementation.
 
-Otra forma de obtener una solución base es ejecutando el sistema sin provocar fallas con *Chaos Monkey*. Para ello, se ejecuta el comando `make up`. La configuración de escalabilidad (cantidad de nodos, etc.) se encuentra en `scripts/configs/update_docker_compose_config.json`, si se modifica este archivo, hace falta ejecutar el comando para realizar el update de docker-compose, este script se encuentra en `scripts/update_docker_compose.py`. La secuencia tras modificar la configuración sería:
-```
-python3 scripts/update_docker_compose.py
-make up
-```
+### 4. Compare
 
-Tras terminar la ejecución, se llama a `make down`. 
-
-**Cuidado**: Los resultados de la ejecución, a diferencia de la solución secuencial, se guardan en `data/output`, creando 1 directorio por cliente. Si hay 2 clientes, se generarían los directorios `data/output/output_0` y `data/output/output_1`. 
-
-
-## Escenarios
-
-A continuación, presentamos los distintos escenarios preparados para demostrar el comportamiento del sistema ante fallas. Los escenarios están almacenados dentro de `demo`, cada uno con su propia configuración de escalabilidad (cantidad de nodos, etc.) para aislar los casos de prueba y lograr probar distintos valores de configuración sin salirnos del mismo escenario.
-
-* Los escenarios toman los datos de input ubicados en `data/input`
-* Los resultados de los escenarios se generan en `data/output`, creando un directorio por cliente.
-
-**Cuidados**: Los resultados de cada escenario pisan lo que había en `data/output`, si había algo.
-
-### 1. Random Kills / Bajas al Azar
-
-**Descripción**: Un script *Chaos Monkey* provoca que se caigan nodos al azar del sistema, cada 10 segundos. Entre los nodos excluídos están los Clientes, Load Balancer, Gateways, RabbitMQ y al menos un Health Checker. La caída de nodos empieza tras 30 segundos después de ejecutar el comando para levantar los contenedores.
-
-Para ejecutar el escenario se utiliza el siguiente comando.
-```
-python3 demo/random_kills_scenario/manual/run_scenario.py
-```
-* La configuración del *Chaos Monkey* se encuentra en `demo/random_kills_scenario/manual/chaos_monkey_config.json`. Se permite configurar los nodos exceptuados de las caídas, y el intervalo de tiempo entre caídas.
-* La configuración de escalabilidad para el escenario (cantidad de nodos, etc.) se encuentra en `demo/random_kills_scenario/manual/docker_compose_config.json`. 
-
-Durante la demo, se manejaron 3 clientes, y con un clúster de nodos Health Checker de 3 nodos.
-
-### 2. Catastrophy / Catástrofe
-
-**Descripción**: Se ejecuta el sistema durante cierto tiempo y luego se matan todos los nodos a excepción de los Clientes, Gateways, Load Balancer y uno de los Health Checker. El comando para la catástrofe se ejecuta 20 segundos después de ejecutar el comando para levantar los contenedores.
-
-Para ejecutar el escenario se utiliza el siguiente comando.
-```
-python3 demo/catastrophy_scenario/run_scenario.py
-```
-* La configuración del script que mata a los nodos se encuentra en `demo/catastrophy_scenario/kill_containers_config.json`. Se permite configurar los nodos que se matarán.
-* La configuración de escalabilidad para el escenario (cantidad de nodos, etc.) se encuentra en `demo/catastrophy_scenario/docker_compose_config.json`. 
-
-### 3. Leader Election / Elección de Líder
-
-**Descripción**: Sólo se ejecutan los contenedores del clúster de nodos Health Checker, en un entorno aislado. Se ejecuta el script de *Chaos Monkey*, el cual mata aleatoriamente cada 10 segundos a algún nodo Health Checker, permitiendo visualizar el proceso de elección de líder y detección de caídas entre peers. El *Chaos Monkey* se ejecuta 15 segundos después de comandar el levantamiento de contenedores.
-
-Este escenario no devuelve ningún resultado, ya que sólo están los nodos Health Checker y es sólo para demostrar el comportamiento de elección de líder. Sin embargo, se puede verificar que esta elección no afecta al resultado en el escenario de Random Kills / Bajas al Azar, matando manualmente al Health Checker líder. Otra opción es configurar que no sólo estén los nodos Health Checker, en el archivo de configuración de escalabilidad.
-
-Para ejecutar el escenario se utiliza el siguiente comando.
-```
-python3 demo/leader_election_scenario/run_scenario.py
+```bash
+python3 scripts/compare_all_outputs.py -c 0   # client 0; use -c 1, -c 2, ...
 ```
 
-* La configuración del *Chaos Monkey* se encuentra en `demo/leader_election_scenario/chaos_monkey_config.json`.
-* La configuración de escalabilidad para el escenario se encuentra en `demo/leader_election_scenario/docker_compose_config.json`.
+### Failure scenarios
 
-### 4. Caída de Clientes / Gateways
+Each scenario has its own scaled-down compose configuration under `demo/`:
 
-**Descripción**: Se ejecuta el sistema durante cierto tiempo y luego se mata un Cliente y/o Gateways, según lo especificado en el archivo de configuración. El comando para matar los contenedores se ejecuta después de 20 segundos de levantar los contenedores.
+| Scenario | Command | What it shows |
+|----------|---------|---------------|
+| Random kills | `python3 demo/random_kills_scenario/manual/run_scenario.py` | A chaos monkey kills a random node every 10 s. Results must match the oracle. |
+| Catastrophe | `python3 demo/catastrophy_scenario/run_scenario.py` | Every node except clients, gateways, load balancer and one health checker is killed at once. |
+| Leader election | `python3 demo/leader_election_scenario/run_scenario.py` | Only the health checker cluster runs while leaders are killed. |
+| Client and gateway crashes | `python3 demo/client_gateway_scenario/run_scenario.py` | A client and the gateways are killed mid run. |
+| Message duplication | `python3 demo/duplication_scenario/run_scenario.py` | Every node republishes messages with probability 0.2 to prove idempotency. |
 
-Debido a que el Cliente no es un nodo monitoreado por los Health Checkers del sistema, su resurrección debe ocurrir manualmente. Esta resurrección no está incluída dentro de la ejecución automática del escenario, sino que se debe llamar a `docker start` en otra terminal para resucitar el cliente.
+### Unit tests
 
-Para ejecutar el escenario se utiliza el siguiente comando.
-```
-python3 demo/client_gateway_scenario/run_scenario.py
-```
-
-* La configuración del script que mata a los nodos se encuentra en `demo/client_gateway_scenario/kill_containers_config.json`. Por defecto se mata a un cliente, y a los dos gateway.
-* La configuración de escalabilidad para el escenario se encuentra en `demo/client_gateway_scenario/docker_compose_config.json`.
-
-### 5. Duplication / Duplicación de Mensajes
-
-**Descripción**: En este escenario no se matan contenedores, sino que se inyectan duplicados artificialmente para demostrar idempotencia de los mensajes. Cada nodo, al publicar un mensaje, tiene una probabilidad configurable de publicarlo dos veces con la misma identidad y datos.
-
-La inyección de duplicados se configura con la variable `duplicate_send_prob`. En la configuración default del escenario, está un valor del *0.2*.
-
-Para ejecutar el escenario se utiliza el siguiente comando.
-```
-python3 demo/duplication_scenario/run_scenario.py
+```bash
+go test ./...
 ```
 
-* La configuración de escalabilidad para el escenario se encuentra en `demo/duplication_scenario/docker_compose_config.json`.
+## Tech stack
 
-## Comparación de Resultados
+Go, RabbitMQ (`amqp091-go`), Parquet (`parquet-go`), Docker and Docker Compose,
+Python 3 for tooling.
 
-Para comparar los resultados entre una ejecución con fallas y una solución base, para un cliente `client_0`, se utiliza el siguiente comando.
-```
-python3 scripts/compare_all_outputs.py -c 0
-```
-Este script toma los directorios base especificados en el archivo de configuración ubicado en `scripts/configs/compare_all_outputs_config.json`, por defecto toma los directorios base de `data/expected_results` y `data/output`. Internamente, el script toma los directorios base y compara los resultados por cliente, es decir, dentro de los directorios base, buscaría comparar los directorios  `data/expected_results/results_0` y `data/output/output_0`. 
+## Team
 
-Para comparar los resultados de los demás clientes, cambiar el flag `-c 0` por `-c 1`, `-c 2`, etc.
+Built by a team of three:
 
-**Cuidados**: Si se decide comparar una solución base que provenga de una ejecución sin fallas (la opción 2), tener en cuenta que ambas dejan los resultados en `data/output` y podrían pisarse si no se guardan los resultados de una en un directorio aparte. En tal caso, asegurarse de actualizar los directorios base del script comparador. Si se usa la solución secuencial (la opción 1), no hacen falta pasos adicionales, ya que se guardan en `data/expected_results`.
+- **Ponnshe** (Nervo Olalla)
+- **Micaela** ([micakaima](https://github.com/micakaima))
+- **nancy-ni**
 
-Otros scripts que se pueden utilizar para comparar resultados son:
-* `scripts/compare_specific_outputs.py`: compara archivos específicos. Sirve para comparar los resultados de cada query individualmente. Se fija que existan las mismas líneas (no mira el orden) la misma cantidad de veces. **NO** sirve para comparar la query 2, que exige comparación de bytes.
-* `scripts/compare_q2_deterministic.py`: se utiliza para comparar resultados de la query 2 en específico. Incluye comparación de bytes (siguiendo un margen de tolerancia) y errores.
+The original repository is
+[micakaima/TA050-sistemas-distribuidos-wikipedia-article-analysis](https://github.com/micakaima/TA050-sistemas-distribuidos-wikipedia-article-analysis).
+This copy keeps the full history.
 
-El script `scripts/compare_all_outputs.py` internamente utiliza estos dos.
-
-
-## Storage de Imágenes
-
-Opcionalmente, se puede utilizar el siguiente comando para descargar de antemano las imágenes de la query 2 en un storage compartido por los nodos que hacen la descarga.
-```
-python3 scripts/seed_image_storage.py
-```
-
-Este script toma los archivos de input ubicados en `data/input` y descarga las imágenes llamando a la API, respetando los Retry-After que ésta pueda devolver. Las imágenes descargadas se encuentran en `data/storage/images`.
-
-Durante la demo, se descargaron las imágenes pertenecientes a sólo 2 archivos de input parquet de inglés y 2 de francés (`en=fr=2`). Aunque el sistema también funciona bien sin ninguna imagen en el storage.
-
-Existen variables de configuración que permiten al sistema dar la posibilidad de leer del storage (`storage_read`), y actualizarlo cuando se descarga correctamente una nueva imagen (`storage_write`). Para realizar las pruebas de tiempo y durante la demo, se configuró  `storage_write=false` así las ejecuciones son fair, teniendo en todas ellas las mismas imágenes dentro del storage.
+The design report (in Spanish) is in `docs/`.
