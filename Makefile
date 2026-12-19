@@ -47,38 +47,3 @@ fmt:
 		exit 1; \
 	fi
 .PHONY: fmt
-
-ROWS ?= 50
-CLIENTS ?= 3
-VOLUME ?=
-ORACLE ?= auto
-INPUT_MODE ?= volume
-COMPOSE_FILE ?= docker-compose.yaml
-TIMEOUT ?= 1200
-EXTRA_ARGS ?=
-
-benchmark:
-	@if [ -n "$(VOLUME)" ]; then \
-		python3 scripts/benchmark_runner.py --volume $(VOLUME) --clients $(CLIENTS) --oracle $(ORACLE) --input-mode $(INPUT_MODE) --compose-file $(COMPOSE_FILE) --timeout $(TIMEOUT) $(EXTRA_ARGS); \
-	else \
-		python3 scripts/benchmark_runner.py --rows $(ROWS) --clients $(CLIENTS) --oracle $(ORACLE) --input-mode $(INPUT_MODE) --compose-file $(COMPOSE_FILE) --timeout $(TIMEOUT) $(EXTRA_ARGS); \
-	fi
-.PHONY: benchmark
-
-DUPLICATE_SEND_PROB_TEST ?= 0.2
-
-# Escenario de duplicación de mensajes: corre el benchmark y compara contra el oráculo.
-duplicate-test:
-	DUPLICATE_SEND_PROB=$(DUPLICATE_SEND_PROB_TEST) $(MAKE) benchmark
-.PHONY: duplicate-test
-
-prepare-expected:
-	@if [ -n "$(VOLUME)" ]; then \
-		python3 scripts/benchmark_runner.py --volume $(VOLUME) --clients $(CLIENTS) --oracle generate --input-mode $(INPUT_MODE) --compose-file $(COMPOSE_FILE) $(EXTRA_ARGS) --skip-docker; \
-	else \
-		python3 scripts/benchmark_runner.py --rows $(ROWS) --clients $(CLIENTS) --oracle generate --input-mode $(INPUT_MODE) --compose-file $(COMPOSE_FILE) $(EXTRA_ARGS) --skip-docker; \
-	fi
-.PHONY: prepare-expected
-
-
-
