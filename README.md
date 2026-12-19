@@ -206,5 +206,3 @@ Built by a team of three:
 The original repository is
 [micakaima/TA050-sistemas-distribuidos-wikipedia-article-analysis](https://github.com/micakaima/TA050-sistemas-distribuidos-wikipedia-article-analysis).
 This copy keeps the full history.
-
-The design report (in Spanish) is in `docs/`.
